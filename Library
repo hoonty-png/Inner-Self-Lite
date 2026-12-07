@@ -1,5 +1,5 @@
 /**
- * Inner Self Lite v2.1 (Lean Stack Edition - Patched)
+ * Inner Self Lite v2.2 (Lean Stack Edition)
  * Based on Inner Self v1.0.2 by LewdLeah
  * Optimized for 2k–4k F2P models, mobile play, and multi-mod stacks
  */
@@ -22,7 +22,7 @@ function InnerSelf(hook, inText) {
         IS_CONFIG_CARD_PINNED_BY_DEFAULT: false
     };
 
-    const VERSION = "v2.1";
+    const VERSION = "v2.2";
     const DIVIDER = "--- THOUGHTS ---";
     const FIXED_SLOTS = ["MASK", "INNER", "GOAL", "SECRET", "MISBELIEF"];
     const MAX_CARD_CHARS = 1000;
@@ -79,7 +79,11 @@ function InnerSelf(hook, inText) {
         const trimmed = card.keys.trim();
         if (!trimmed.startsWith("{") || !trimmed.includes("\"agent\"")) return null;
         const meta = deserialize(trimmed);
-        return typeof meta.agent === "string" ? meta : null;
+        if (typeof meta.agent !== "string") return null;
+        const keys = Object.keys(meta);
+        const isLegacy = keys.length === 1 && keys[0] === "agent";
+        if (meta.innerself !== 1 && !isLegacy) return null;
+        return meta;
     };
 
     const isBrainCard = (card) => Boolean(cleanWord(getBrainMeta(card)?.agent || ""));
@@ -152,6 +156,7 @@ function InnerSelf(hook, inText) {
                 if (ag && !existingMetaAgents.has(ag.toLowerCase())) {
                     existingMetaAgents.add(ag.toLowerCase());
                     meta.agent = ag;
+                    meta.innerself = 1;
                     card.keys = JSON.stringify(meta);
                 } else {
                     storyCards.splice(i, 1);
@@ -333,6 +338,22 @@ function InnerSelf(hook, inText) {
         return cfg;
     };
 
+    const registerRosterNpc = (config, name) => {
+        if (!config?.card || !name) return false;
+        const low = name.toLowerCase();
+        if (config.agents.some(a => a.toLowerCase() === low)) return false;
+        config.agents.push(name);
+        const tbNpc = getTBNpc(name);
+        const tbAliases = Array.isArray(tbNpc?.aliases) ? tbNpc.aliases.map(cleanWord).filter(Boolean) : [];
+        config.aliasMap[name] = [...new Set([name, ...tbAliases])];
+        const descText = String(config.card.description || "").trimEnd();
+        const hasNpcList = /NPC\s*LIST[^\n:]*:/i.test(descText);
+        config.card.description = hasNpcList
+            ? `${descText}\n${name}`
+            : `${descText}\n\nNPC LIST (Highest priority first):\n\n${name}`;
+        return true;
+    };
+
     const findOrCreateBrainCard = (name, createIfMissing = false) => {
         const low = name.toLowerCase();
         for (const card of storyCards) {
@@ -341,7 +362,7 @@ function InnerSelf(hook, inText) {
         }
         if (!createIfMissing) return null;
         const created = addStoryCard(
-            JSON.stringify({ agent: name }),
+            JSON.stringify({ agent: name, innerself: 1 }),
             `// initialized @ D${getTBDay() ?? 1}`,
             "Brain",
             name,
@@ -420,6 +441,7 @@ function InnerSelf(hook, inText) {
     };
 
     const serializeBrainNotes = ({ pinned, slots, beats }, charLimit = MAX_CARD_CHARS, asJson = false) => {
+        let localPinned = String(pinned || "").trim();
         const localSlots = { ...slots };
         const curBeats = [...beats].slice(-3);
         const buildThoughtBody = () => {
@@ -439,8 +461,8 @@ function InnerSelf(hook, inText) {
             return out.join("\n");
         };
         const assemble = (body) => {
-            if (pinned && body) return `${pinned}\n\n${DIVIDER}\n${body}`;
-            if (pinned) return `${pinned}\n\n${DIVIDER}`;
+            if (localPinned && body) return `${localPinned}\n\n${DIVIDER}\n${body}`;
+            if (localPinned) return `${localPinned}\n\n${DIVIDER}`;
             return body ? `${DIVIDER}\n${body}` : DIVIDER;
         };
         let result = assemble(buildThoughtBody());
@@ -459,6 +481,16 @@ function InnerSelf(hook, inText) {
                 }
                 result = assemble(buildThoughtBody());
             }
+        }
+        if (result.length > charLimit && localPinned) {
+            const body = buildThoughtBody();
+            const overhead = body ? `\n\n${DIVIDER}\n${body}`.length : `\n\n${DIVIDER}`.length;
+            const maxPinned = Math.max(0, charLimit - overhead);
+            localPinned = maxPinned >= 4 ? `${localPinned.slice(0, maxPinned - 3).trimEnd()}...` : "";
+            result = assemble(body);
+        }
+        if (result.length > charLimit) {
+            result = result.slice(0, charLimit).trimEnd();
         }
         return result.trim();
     };
@@ -542,9 +574,9 @@ function InnerSelf(hook, inText) {
 
     if (hook === "input") {
         let cmdStr = text.trim();
-        const sayMatch = cmdStr.match(/^>\s*[\s\S]*?\s+(?:says?|does?)\s+"([\s\S]*)"$/i);
+        const sayMatch = cmdStr.match(/^>\s*[\s\S]*?\s+(?:says?|does?)(?:,)?\s+"([\s\S]*)"$/i);
         if (sayMatch) cmdStr = sayMatch[1].trim();
-        else if (cmdStr.startsWith(">")) cmdStr = cmdStr.replace(/^>\s*You\s+/i, "").trim();
+        else if (cmdStr.startsWith(">")) cmdStr = cmdStr.replace(/^>\s*(?:You\s+)?/i, "").trim();
         if (/^\/brain(?:\s|$)/i.test(cmdStr)) {
             const config = getConfig();
             const arg = cmdStr.replace(/^\/brain\s*/i, "").trim();
@@ -570,14 +602,19 @@ function InnerSelf(hook, inText) {
             if (sep !== -1) {
                 const target = cleanWord(rest.slice(0, sep));
                 const note = rest.slice(sep).replace(/^\s*[|:]\s*/, "").trim();
+                if (!target || !note) {
+                    state.message = `Usage: /pin Name | Your pinned note`;
+                    IS.cmd = true; globalThis.text = "\u200B"; return globalThis.text;
+                }
                 const config = getConfig();
                 const ag = config.agents.find(a => a.toLowerCase() === target.toLowerCase()) || target;
+                const wasAdded = registerRosterNpc(config, ag);
                 const card = findOrCreateBrainCard(ag, true);
                 if (card) {
                     const parsed = parseBrainNotes(card.description);
                     parsed.pinned = parsed.pinned ? `${parsed.pinned}\n${note}` : note;
                     card.description = serializeBrainNotes(parsed, MAX_CARD_CHARS, config.json);
-                    state.message = `Pinned note added to ${ag}.`;
+                    state.message = `Pinned note added to ${ag}${wasAdded ? " (added to NPC LIST)" : ""}.`;
                 } else {
                     state.message = `Could not create Brain card for ${ag}.`;
                 }
@@ -637,8 +674,8 @@ function InnerSelf(hook, inText) {
         const needleIdx = text.indexOf(needle);
         const storyChars = needleIdx !== -1 ? Math.max(0, text.length - needleIdx) : text.length;
         const baseCap = isTightModel ? TIGHT_TOTAL_CHARS : MAX_CARD_CHARS;
-        const scaledCap = Math.max(200, Math.round(baseCap * (config.percent / 30)));
-        const pctBudget = storyChars > 0 ? Math.max(250, Math.floor(storyChars * (config.percent / 100))) : scaledCap;
+        const scaledCap = Math.max(80, Math.round(baseCap * (config.percent / 30)));
+        const pctBudget = storyChars > 0 ? Math.max(80, Math.floor(storyChars * (config.percent / 100))) : scaledCap;
         const totalBudget = Math.min(scaledCap, pctBudget, MAX_CARD_CHARS * Math.max(1, chosenAgents.length));
         const getSliceBudget = (index, totalCount) => {
             if (totalCount <= 1) return totalBudget;
