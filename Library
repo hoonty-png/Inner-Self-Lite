@@ -60,9 +60,13 @@ function InnerSelf(hook, inText) {
 
     const historyHash = () => {
         let n = 0;
-        const serialized = JSON.stringify(history.slice(-30));
-        for (let i = 0; i < serialized.length; i++) {
-            n = ((31 * n) + serialized.charCodeAt(i)) | 0;
+        const recent = history.slice(-30);
+        for (let i = 0; i < recent.length; i++) {
+            const a = recent[i];
+            const chunk = `${a?.type || ""}\x00${a?.text ?? a?.rawText ?? ""}\x01`;
+            for (let j = 0; j < chunk.length; j++) {
+                n = ((31 * n) + chunk.charCodeAt(j)) | 0;
+            }
         }
         return n.toString(16);
     };
@@ -88,7 +92,15 @@ function InnerSelf(hook, inText) {
 
     const isBrainCard = (card) => Boolean(cleanWord(getBrainMeta(card)?.agent || ""));
 
-    const getPrevAction = () => history.findLast(a => !/^[\u200B-\u200D\s]*$/.test(a?.text ?? a?.rawText ?? ""));
+    const getPrevAction = () => {
+        for (let i = history.length - 1; i >= 0; i--) {
+            const a = history[i];
+            if (!/^[\u200B-\u200D\s]*$/.test(a?.text ?? a?.rawText ?? "")) {
+                return a;
+            }
+        }
+        return undefined;
+    };
 
     const getTB = () => (state.tbEngine && typeof state.tbEngine === "object") ? state.tbEngine : null;
     const getTBDay = () => {
@@ -134,6 +146,129 @@ function InnerSelf(hook, inText) {
         }
     };
 
+    const parseBrainNotes = (desc = "") => {
+        const textDesc = String(desc || "").trim();
+        let pinnedLines = [];
+        let thoughtText = textDesc;
+        const divIdx = textDesc.indexOf(DIVIDER);
+        if (divIdx !== -1) {
+            pinnedLines = textDesc.slice(0, divIdx).split("\n").map(l => l.trimEnd()).filter(Boolean);
+            thoughtText = textDesc.slice(divIdx + DIVIDER.length).trim();
+        } else if (textDesc.startsWith("{")) {
+            thoughtText = textDesc;
+        } else {
+            const rawLines = textDesc.split("\n");
+            const bodyLines = [];
+            let hitThoughts = false;
+            for (const line of rawLines) {
+                const t = line.trim();
+                if (!t) continue;
+                const isFixed = /^(?:MASK|INNER|GOAL|SECRET|MISBELIEF)\s*:/i.test(t);
+                const isBeat = /^(?:BEAT_\d+\s*:|-\s+|\[D\d+\])/i.test(t);
+                const isLegacy = /^[a-z0-9_]+\s*:\s*\d+\s*→/i.test(t);
+                const isJsonLine = t.startsWith("{") && t.endsWith("}");
+                if (hitThoughts || isFixed || isBeat || isLegacy || isJsonLine) {
+                    hitThoughts = true;
+                    bodyLines.push(t);
+                } else {
+                    pinnedLines.push(line.trimEnd());
+                }
+            }
+            thoughtText = bodyLines.join("\n");
+        }
+        const slots = {};
+        const beats = [];
+        const trimmedThoughts = thoughtText.trim();
+        if (trimmedThoughts.startsWith("{")) {
+            const obj = deserialize(trimmedThoughts);
+            for (const k of Object.keys(obj)) {
+                const up = k.toUpperCase();
+                if (FIXED_SLOTS.includes(up) && typeof obj[k] === "string" && obj[k].trim()) {
+                    slots[up] = obj[k].trim();
+                }
+            }
+            const rawBeats = Array.isArray(obj.BEATS) ? obj.BEATS : (Array.isArray(obj.beats) ? obj.beats : []);
+            for (const b of rawBeats) {
+                if (typeof b === "string" && b.trim()) beats.push(b.trim());
+            }
+            return { pinned: pinnedLines.join("\n").trim(), slots, beats: beats.slice(-3), isJson: true };
+        }
+        for (const raw of thoughtText.split("\n")) {
+            const line = raw.trim();
+            if (!line) continue;
+            const slotMatch = line.match(/^(MASK|INNER|GOAL|SECRET|MISBELIEF)\s*:\s*([\s\S]+)$/i);
+            if (slotMatch) {
+                slots[slotMatch[1].toUpperCase()] = slotMatch[2].trim();
+                continue;
+            }
+            const legacyMatch = line.match(/^[a-z0-9_]+\s*:\s*\d+\s*→\s*([\s\S]+)$/i);
+            const beatMatch = line.match(/^(?:(?:BEAT_\d+\s*:|-)\s*(\[D\d+\]\s*)?|(\[D\d+\]\s*))([\s\S]+)$/i);
+            if (legacyMatch) {
+                beats.push(legacyMatch[1].trim());
+            } else if (beatMatch) {
+                const dayTag = beatMatch[1] || beatMatch[2] || "";
+                const body = (beatMatch[3] || "").trim();
+                if (body) beats.push(`${dayTag}${body}`.trim());
+            }
+        }
+        return { pinned: pinnedLines.join("\n").trim(), slots, beats: beats.slice(-3), isJson: false };
+    };
+
+    const serializeBrainNotes = ({ pinned, slots, beats }, charLimit = MAX_CARD_CHARS, asJson = false) => {
+        let localPinned = String(pinned || "").trim();
+        const localSlots = { ...slots };
+        const curBeats = [...beats].slice(-3);
+        const buildThoughtBody = () => {
+            if (asJson) {
+                const obj = {};
+                for (const key of FIXED_SLOTS) {
+                    if (localSlots[key]) obj[key] = localSlots[key];
+                }
+                if (curBeats.length > 0) obj.BEATS = curBeats;
+                return Object.keys(obj).length ? JSON.stringify(obj) : "";
+            }
+            const out = [];
+            for (const key of FIXED_SLOTS) {
+                if (localSlots[key]) out.push(`${key}: ${localSlots[key]}`);
+            }
+            for (const b of curBeats) out.push(`- ${b}`);
+            return out.join("\n");
+        };
+        const assemble = (body) => {
+            if (localPinned && body) return `${localPinned}\n\n${DIVIDER}\n${body}`;
+            if (localPinned) return `${localPinned}\n\n${DIVIDER}`;
+            return body ? `${DIVIDER}\n${body}` : DIVIDER;
+        };
+        let result = assemble(buildThoughtBody());
+        while (result.length > charLimit && curBeats.length > 0) {
+            curBeats.shift();
+            result = assemble(buildThoughtBody());
+        }
+        for (const dropKey of ["MISBELIEF", "SECRET", "GOAL", "INNER", "MASK"]) {
+            if (result.length <= charLimit) break;
+            if (localSlots[dropKey]) {
+                const excess = result.length - charLimit;
+                if (localSlots[dropKey].length - excess >= 24) {
+                    localSlots[dropKey] = localSlots[dropKey].slice(0, localSlots[dropKey].length - excess - 4).trim();
+                } else {
+                    delete localSlots[dropKey];
+                }
+                result = assemble(buildThoughtBody());
+            }
+        }
+        if (result.length > charLimit && localPinned) {
+            const body = buildThoughtBody();
+            const overhead = body ? `\n\n${DIVIDER}\n${body}`.length : `\n\n${DIVIDER}`.length;
+            const maxPinned = Math.max(0, charLimit - overhead);
+            localPinned = maxPinned >= 4 ? `${localPinned.slice(0, maxPinned - 3).trimEnd()}...` : "";
+            result = assemble(body);
+        }
+        if (result.length > charLimit) {
+            result = result.slice(0, charLimit).trimEnd();
+        }
+        return result.trim();
+    };
+
     const getConfig = (pending = new Set()) => {
         const fallback = {
             allow: true, guide: false, player: "", pov: 2, maxActive: 3, percent: 30,
@@ -144,6 +279,7 @@ function InnerSelf(hook, inText) {
         const target = simplify("Configure Inner Self");
 
         const existingMetaAgents = new Set();
+        const seenBrainCards = {};
         for (let i = storyCards.length - 1; i >= 0; i--) {
             const card = storyCards[i];
             if (!card || typeof card !== "object") {
@@ -153,20 +289,53 @@ function InnerSelf(hook, inText) {
             const meta = getBrainMeta(card);
             if (meta) {
                 const ag = cleanWord(meta.agent || "");
-                if (ag && !existingMetaAgents.has(ag.toLowerCase())) {
-                    existingMetaAgents.add(ag.toLowerCase());
+                const lowAg = ag.toLowerCase();
+                if (!ag) {
+                    storyCards.splice(i, 1);
+                } else if (!seenBrainCards[lowAg]) {
+                    existingMetaAgents.add(lowAg);
                     meta.agent = ag;
                     meta.innerself = 1;
                     card.keys = JSON.stringify(meta);
+                    seenBrainCards[lowAg] = card;
                 } else {
+                    const kept = seenBrainCards[lowAg];
+                    const keptParsed = parseBrainNotes(kept.description);
+                    const dupParsed = parseBrainNotes(card.description);
+                    let changed = false;
+                    if (!keptParsed.pinned && dupParsed.pinned) {
+                        keptParsed.pinned = dupParsed.pinned;
+                        changed = true;
+                    }
+                    for (const slotKey of FIXED_SLOTS) {
+                        if (!keptParsed.slots[slotKey] && dupParsed.slots[slotKey]) {
+                            keptParsed.slots[slotKey] = dupParsed.slots[slotKey];
+                            changed = true;
+                        }
+                    }
+                    if (keptParsed.beats.length < 3 && dupParsed.beats.length > 0) {
+                        const mergedBeats = [...new Set([...dupParsed.beats, ...keptParsed.beats])].slice(-3);
+                        if (mergedBeats.length !== keptParsed.beats.length) {
+                            keptParsed.beats = mergedBeats;
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        kept.description = serializeBrainNotes(keptParsed, MAX_CARD_CHARS, keptParsed.isJson);
+                    }
                     storyCards.splice(i, 1);
                 }
                 continue;
             }
             if (typeof card.title !== "string" || card.title.length > 100) continue;
-            if (card.title.startsWith("@") && !card.title.includes("figure")) {
+            if (
+                card.title.startsWith("@")
+                && !card.title.includes("figure")
+                && !cleanStr(card.keys || "")
+                && (!card.type || /^(?:character|npc|brain)$/i.test(String(card.type).trim()))
+            ) {
                 const ag = cleanWord(card.title.replace(/^[@\s]*/, ""));
-                if (ag) {
+                if (ag && ag.length <= 40) {
                     card.title = ag;
                     pending.add(ag);
                 }
@@ -320,18 +489,6 @@ function InnerSelf(hook, inText) {
             cfg.aliasMap = fallbackRoster.aliasMap;
         }
 
-        if (npcMatch) {
-            const activeSet = new Set(cfg.agents.map(a => a.toLowerCase()));
-            for (let i = storyCards.length - 1; i >= 0; i--) {
-                const c = storyCards[i];
-                const meta = getBrainMeta(c);
-                if (meta) {
-                    const ag = cleanWord(meta.agent || "").toLowerCase();
-                    if (ag && !activeSet.has(ag)) storyCards.splice(i, 1);
-                }
-            }
-        }
-
         cfg.card.type = "class";
         cfg.card.title = "Configure \nInner Self";
         cfg.card.entry = buildEntry();
@@ -371,128 +528,6 @@ function InnerSelf(hook, inText) {
         );
         if (created && typeof created === "object") return created;
         return storyCards.find(c => (getBrainMeta(c)?.agent || "").toLowerCase() === low) || null;
-    };
-
-    const parseBrainNotes = (desc = "") => {
-        const textDesc = String(desc || "").trim();
-        let pinnedLines = [];
-        let thoughtText = textDesc;
-        const divIdx = textDesc.indexOf(DIVIDER);
-        if (divIdx !== -1) {
-            pinnedLines = textDesc.slice(0, divIdx).split("\n").map(l => l.trimEnd()).filter(Boolean);
-            thoughtText = textDesc.slice(divIdx + DIVIDER.length).trim();
-        } else if (textDesc.startsWith("{")) {
-            thoughtText = textDesc;
-        } else {
-            const rawLines = textDesc.split("\n");
-            const bodyLines = [];
-            let hitThoughts = false;
-            for (const line of rawLines) {
-                const t = line.trim();
-                if (!t) continue;
-                const isFixed = /^(?:MASK|INNER|GOAL|SECRET|MISBELIEF)\s*:/i.test(t);
-                const isBeat = /^(?:BEAT_\d+|\[D\d+\])/i.test(t);
-                const isLegacy = /^[a-z0-9_]+\s*:\s*\d+\s*→/i.test(t);
-                const isJsonLine = t.startsWith("{") && t.endsWith("}");
-                if (hitThoughts || isFixed || isBeat || isLegacy || isJsonLine) {
-                    hitThoughts = true;
-                    bodyLines.push(t);
-                } else {
-                    pinnedLines.push(line.trimEnd());
-                }
-            }
-            thoughtText = bodyLines.join("\n");
-        }
-        const slots = {};
-        const beats = [];
-        const trimmedThoughts = thoughtText.trim();
-        if (trimmedThoughts.startsWith("{")) {
-            const obj = deserialize(trimmedThoughts);
-            for (const k of Object.keys(obj)) {
-                const up = k.toUpperCase();
-                if (FIXED_SLOTS.includes(up) && typeof obj[k] === "string" && obj[k].trim()) {
-                    slots[up] = obj[k].trim();
-                }
-            }
-            const rawBeats = Array.isArray(obj.BEATS) ? obj.BEATS : (Array.isArray(obj.beats) ? obj.beats : []);
-            for (const b of rawBeats) {
-                if (typeof b === "string" && b.trim()) beats.push(b.trim());
-            }
-            return { pinned: pinnedLines.join("\n").trim(), slots, beats: beats.slice(-3), isJson: true };
-        }
-        for (const raw of thoughtText.split("\n")) {
-            const line = raw.trim();
-            if (!line) continue;
-            const slotMatch = line.match(/^(MASK|INNER|GOAL|SECRET|MISBELIEF)\s*:\s*([\s\S]+)$/i);
-            if (slotMatch) {
-                slots[slotMatch[1].toUpperCase()] = slotMatch[2].trim();
-                continue;
-            }
-            const beatMatch = line.match(/^(?:BEAT_\d+\s*:\s*|-\s*)?(\[D\d+\]\s*)?([\s\S]+)$/i);
-            const legacyMatch = line.match(/^[a-z0-9_]+\s*:\s*\d+\s*→\s*([\s\S]+)$/i);
-            if (legacyMatch) {
-                beats.push(legacyMatch[1].trim());
-            } else if (beatMatch) {
-                const val = `${beatMatch[1] || ""}${beatMatch[2]}`.trim();
-                if (val) beats.push(val);
-            }
-        }
-        return { pinned: pinnedLines.join("\n").trim(), slots, beats: beats.slice(-3), isJson: false };
-    };
-
-    const serializeBrainNotes = ({ pinned, slots, beats }, charLimit = MAX_CARD_CHARS, asJson = false) => {
-        let localPinned = String(pinned || "").trim();
-        const localSlots = { ...slots };
-        const curBeats = [...beats].slice(-3);
-        const buildThoughtBody = () => {
-            if (asJson) {
-                const obj = {};
-                for (const key of FIXED_SLOTS) {
-                    if (localSlots[key]) obj[key] = localSlots[key];
-                }
-                if (curBeats.length > 0) obj.BEATS = curBeats;
-                return Object.keys(obj).length ? JSON.stringify(obj) : "";
-            }
-            const out = [];
-            for (const key of FIXED_SLOTS) {
-                if (localSlots[key]) out.push(`${key}: ${localSlots[key]}`);
-            }
-            for (const b of curBeats) out.push(`- ${b}`);
-            return out.join("\n");
-        };
-        const assemble = (body) => {
-            if (localPinned && body) return `${localPinned}\n\n${DIVIDER}\n${body}`;
-            if (localPinned) return `${localPinned}\n\n${DIVIDER}`;
-            return body ? `${DIVIDER}\n${body}` : DIVIDER;
-        };
-        let result = assemble(buildThoughtBody());
-        while (result.length > charLimit && curBeats.length > 0) {
-            curBeats.shift();
-            result = assemble(buildThoughtBody());
-        }
-        for (const dropKey of ["MISBELIEF", "SECRET", "GOAL", "INNER", "MASK"]) {
-            if (result.length <= charLimit) break;
-            if (localSlots[dropKey]) {
-                const excess = result.length - charLimit;
-                if (localSlots[dropKey].length - excess >= 24) {
-                    localSlots[dropKey] = localSlots[dropKey].slice(0, localSlots[dropKey].length - excess - 4).trim();
-                } else {
-                    delete localSlots[dropKey];
-                }
-                result = assemble(buildThoughtBody());
-            }
-        }
-        if (result.length > charLimit && localPinned) {
-            const body = buildThoughtBody();
-            const overhead = body ? `\n\n${DIVIDER}\n${body}`.length : `\n\n${DIVIDER}`.length;
-            const maxPinned = Math.max(0, charLimit - overhead);
-            localPinned = maxPinned >= 4 ? `${localPinned.slice(0, maxPinned - 3).trimEnd()}...` : "";
-            result = assemble(body);
-        }
-        if (result.length > charLimit) {
-            result = result.slice(0, charLimit).trimEnd();
-        }
-        return result.trim();
     };
 
     const buildSubtextBlock = (agentName, { pinned, slots, beats }, sliceLimit) => {
@@ -731,10 +766,10 @@ function InnerSelf(hook, inText) {
             const asPlayer = config.player ? ` (as ${config.player})` : "";
             const taskPrompt = [
                 `<SYSTEM>`,
-                `On line 1 ONLY, output one hidden thought for ${targetAgent} inside double brackets:`,
+                `Line 1 ONLY: write one private thought for ${targetAgent} in double brackets:`,
                 `[[INNER: 1st-person thought <=15 words]]`,
-                `(Tags: MASK, INNER, GOAL, SECRET, MISBELIEF, BEAT).`,
-                `Then write ${povLabel} novel prose${asPlayer}. Never use "REACTION:" or "Name:" script headers. React only to what ${targetAgent} directly sees/hears.`,
+                `(Allowed tags: MASK, INNER, GOAL, SECRET, MISBELIEF, BEAT).`,
+                `Line 2+: continue directly in seamless ${povLabel} novel prose${asPlayer} with no speaker labels or prefixes. ${targetAgent} reacts only to what they directly see or hear.`,
                 `</SYSTEM>`
             ].join("\n");
             text = `${text.trimEnd()}\n\n${taskPrompt}\n\n`;
@@ -760,20 +795,41 @@ function InnerSelf(hook, inText) {
         return config.debug ? `${full}\n\n` : "";
     });
     if (!config.debug) {
-        stripped = stripped.replace(/\[\[?\s*(?:MASK|INNER|GOAL|SECRET|MISBELIEF|MISSELF|BEAT|REACTION|THOUGHT|SUBTEXT)\s*:[^\]\n]*\]?\]?/gi, "");
+        stripped = stripped.replace(/\[\[?\s*(?:MASK|INNER|GOAL|SECRET|MISBELIEF|MISSELF|BEAT|REACTION|THOUGHT|SUBTEXT|INNER\s*SELF|INNER\s*THOUGHT)\s*:[^\]\n]*\]?\]?/gi, "");
     }
-    stripped = stripped.split("\n").filter(line => {
-        const t = line.trim();
-        return !(
-            /^<\/?SYSTEM>$/i.test(t)
-            || /^(?:Valid SLOTs|STRICT OUTPUT|SHORT TASK|EXACT SHAPE|\(Tags):/i.test(t)
-            || /^On line 1 ONLY, output one hidden thought/i.test(t)
-            || /^Then write .* novel prose/i.test(t)
-            || /^Before continuing in .* output ONE compact internal update/i.test(t)
-            || /^(?:MASK|INNER|GOAL|SECRET|MISBELIEF|MISSELF|BEAT|REACTION)\s*:/i.test(t)
-            || (!config.debug && /^\[{1,2}\s*(?:MASK|INNER|GOAL|SECRET|MISBELIEF|MISSELF|BEAT|REACTION|THOUGHT|SUBTEXT)\s*:/i.test(t))
-        );
-    }).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+    const knownNames = [
+        activeName,
+        ...(config.agents || []),
+        ...Object.values(config.aliasMap || {}).flat()
+    ]
+        .map(cleanWord)
+        .filter(n => n.length >= 2);
+    const uniqueNames = [...new Set(knownNames)].sort((a, b) => b.length - a.length);
+    const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const npcHeaderRegex = uniqueNames.length
+        ? new RegExp(`^[*_\\s]*(?:${uniqueNames.map(escRe).join("|")})(?:\\s*\\([^)\\n]{1,40}\\))?\\s*:[*_\\s]*`, "i")
+        : null;
+
+    stripped = stripped
+        .split("\n")
+        .filter(line => {
+            const t = line.trim();
+            return !(
+                /^<\/?SYSTEM>$/i.test(t)
+                || /^(?:Valid SLOTs|STRICT OUTPUT|SHORT TASK|EXACT SHAPE|\(?(?:Allowed )?Tags|Line [12][+: ]):/i.test(t)
+                || /^(?:On line 1 ONLY|Line 1 ONLY|Then write .* novel prose|Line 2\+: continue|Before continuing in .* output ONE)/i.test(t)
+                || /^[*_\s]*(?:MASK|INNER|GOAL|SECRET|MISBELIEF|MISSELF|BEAT|THOUGHT|SUBTEXT|INNER\s*SELF|INNER\s*THOUGHT|INTERNAL\s*THOUGHT)\s*:/i.test(t)
+                || (!config.debug && /^\[{1,2}\s*(?:MASK|INNER|GOAL|SECRET|MISBELIEF|MISSELF|BEAT|REACTION|THOUGHT|SUBTEXT)\s*:/i.test(t))
+            );
+        })
+        .map(line => {
+            let out = line.replace(/^[*_\s]*(?:REACTION|NARRATION|PROSE|STORY|RESPONSE|CONTINUATION)\s*:[*_\s]*/i, "");
+            if (npcHeaderRegex) out = out.replace(npcHeaderRegex, "");
+            return out;
+        })
+        .join("\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
     globalThis.text = stripped || "\u200B";
     const curHash = historyHash();
     if (activeName && updates.length > 0 && IS.hash !== curHash) {
