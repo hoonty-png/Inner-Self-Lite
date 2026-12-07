@@ -1,5 +1,8 @@
+// @cache-compatible
 const modifier = (text) => {
     text = InnerSelf("context", text);
-    return { text };
+    const shouldStop = globalThis.stop === true;
+    globalThis.stop = false;
+    return { text, stop: shouldStop };
 };
 modifier(text);
