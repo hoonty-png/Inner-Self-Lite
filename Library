@@ -1,0 +1,645 @@
+/**
+ * Inner Self Lite v2.1 (Lean Stack Edition)
+ * Based on Inner Self v1.0.2 by LewdLeah
+ * Optimized for 2k–4k F2P models, mobile play, and multi-mod stacks
+ */
+function InnerSelf(hook, inText) {
+    "use strict";
+
+    const S = {
+        IMPORTANT_SCENARIO_CHARACTERS: "",
+        IS_INNER_SELF_ENABLED_BY_DEFAULT: true,
+        PREDETERMINED_PLAYER_CHARACTER_NAME: "",
+        FIRST_SECOND_OR_THIRD_PERSON_POV: 2,
+        MAX_ACTIVE_NPCS_PER_SCENE: 3,
+        PERCENTAGE_OF_RECENT_STORY_USED_FOR_BRAINS: 30,
+        NUMBER_OF_ACTIONS_TO_LOOK_BACK_FOR_TRIGGERS: 5,
+        ACTIVE_CHARACTERS_VISUAL_INDICATOR_SYMBOL: "🎭",
+        THOUGHT_FORMATION_CHANCE_PER_TURN: 60,
+        IS_THOUGHT_CHANCE_HALF_FOR_DO_SAY_STORY: true,
+        IS_JSON_FORMAT_USED_FOR_BRAIN_CARD_NOTES: false,
+        IS_DEBUG_MODE_ENABLED_BY_DEFAULT: false,
+        IS_CONFIG_CARD_PINNED_BY_DEFAULT: false
+    };
+
+    const VERSION = "v2.1";
+    const DIVIDER = "--- THOUGHTS ---";
+    const FIXED_SLOTS = ["MASK", "INNER", "GOAL", "SECRET", "MISBELIEF"];
+    const MAX_CARD_CHARS = 1000;
+    const TIGHT_TOTAL_CHARS = 600;
+
+    if (typeof inText === "string") {
+        globalThis.text = inText;
+    }
+    if (
+        !globalThis.state || typeof state !== "object"
+        || !globalThis.info || typeof info !== "object"
+        || !Array.isArray(globalThis.storyCards)
+        || typeof addStoryCard !== "function"
+        || !Array.isArray(globalThis.history)
+        || typeof text !== "string"
+    ) {
+        globalThis.text ||= " ";
+        return globalThis.text;
+    }
+
+    const IS = state.InnerSelf = Object.assign({
+        agent: "",
+        hash: "",
+        ops: 0,
+        cmd: false,
+        frozen: {},
+        snap: null
+    }, state.InnerSelf || {});
+    IS.frozen ||= {};
+
+    const cleanStr = (s = "") => String(s).replace(/[\u200B-\u200D]+/g, "").trim();
+    const cleanWord = (s = "") => cleanStr(s).replace(/,/g, "").replace(/\s+/g, " ");
+    const simplify = (s = "") => String(s).toLowerCase().replace(/[^a-z]+/g, "");
+    const getActionCount = () => Number.isInteger(info?.actionCount) ? Math.abs(info.actionCount) : history.length;
+
+    const historyHash = () => {
+        let n = 0;
+        const serialized = JSON.stringify(history.slice(-30));
+        for (let i = 0; i < serialized.length; i++) {
+            n = ((31 * n) + serialized.charCodeAt(i)) | 0;
+        }
+        return n.toString(16);
+    };
+
+    const deserialize = (str = "") => {
+        try {
+            const p = JSON.parse(str);
+            return (p && typeof p === "object" && !Array.isArray(p)) ? p : {};
+        } catch { return {}; }
+    };
+
+    const getPrevAction = () => history.findLast(a => !/^[\u200B-\u200D\s]*$/.test(a?.text ?? a?.rawText ?? ""));
+
+    const getTB = () => (state.tbEngine && typeof state.tbEngine === "object") ? state.tbEngine : null;
+    const getTBDay = () => {
+        const d = getTB()?.time?.day;
+        return Number.isInteger(d) ? d : null;
+    };
+    const getTBNpc = (name) => {
+        const npcs = getTB()?.npcs;
+        if (!npcs || typeof npcs !== "object") return null;
+        const low = name.toLowerCase();
+        if (npcs[low]) return npcs[low];
+        for (const key in npcs) {
+            if ((npcs[key]?.name || "").toLowerCase() === low) return npcs[key];
+        }
+        return null;
+    };
+
+    const parseRoster = (rawList = []) => {
+        const agents = [];
+        const aliasMap = {};
+        const seen = new Set();
+        for (const item of rawList) {
+            if (typeof item !== "string") continue;
+            const eq = item.indexOf("=");
+            const name = cleanWord(eq === -1 ? item : item.slice(0, eq));
+            if (!name || seen.has(name.toLowerCase())) continue;
+            seen.add(name.toLowerCase());
+            agents.push(name);
+            const rawAliases = eq === -1 ? [] : item.slice(eq + 1).split(/[,;]/).map(cleanWord).filter(Boolean);
+            const tbNpc = getTBNpc(name);
+            const tbAliases = Array.isArray(tbNpc?.aliases) ? tbNpc.aliases.map(cleanWord).filter(Boolean) : [];
+            aliasMap[name] = [...new Set([name, ...rawAliases, ...tbAliases])];
+        }
+        return { agents, aliasMap };
+    };
+
+    const deindicate = (card = {}) => {
+        if (typeof card.title !== "string") {
+            card.title = "";
+        } else if (card.title.includes("\u200B")) {
+            card.title = card.title.slice(card.title.indexOf("\u200B") + 1).replaceAll("\u200B", "").trim();
+        }
+    };
+
+    const getConfig = (pending = new Set()) => {
+        const fallback = {
+            allow: true, guide: false, player: "", pov: 2, maxActive: 3, percent: 30,
+            distance: 5, indicator: "🎭", chance: 60, half: true,
+            json: false, debug: false, pin: false, agentsRaw: []
+        };
+        const cfg = { card: null };
+        const target = simplify("Configure Inner Self");
+
+        const existingMetaAgents = new Set();
+        for (let i = storyCards.length - 1; i >= 0; i--) {
+            const card = storyCards[i];
+            if (!card || typeof card !== "object") {
+                storyCards.splice(i, 1);
+                continue;
+            }
+            if (typeof card.keys === "string" && card.keys.includes("\"agent\"")) {
+                const meta = deserialize(card.keys);
+                const ag = cleanWord(meta.agent || "");
+                if (ag && !existingMetaAgents.has(ag.toLowerCase())) {
+                    existingMetaAgents.add(ag.toLowerCase());
+                    meta.agent = ag;
+                    card.keys = JSON.stringify(meta);
+                } else {
+                    card.keys = "";
+                }
+                continue;
+            }
+            if (typeof card.title !== "string" || card.title.length > 100) continue;
+            if (card.title.startsWith("@") && !card.title.includes("figure")) {
+                const ag = cleanWord(card.title.replace(/^[@\s]*/, ""));
+                if (ag) {
+                    card.title = ag;
+                    pending.add(ag);
+                }
+                continue;
+            }
+            const cur = simplify(card.title);
+            if (cur === target || cur.includes("configureinnerself")) {
+                if (!cfg.card) cfg.card = card;
+                else storyCards.splice(i, 1);
+            }
+        }
+
+        const buildEntry = () => [
+            `> Inner Self ${VERSION} simulates lean NPC psychology, subtext, and motives.`,
+            `> Enable Inner Self: ${cfg.allow}`,
+            `> Show detailed guide: ${cfg.guide}`,
+            `> First name of player character: "${cfg.player || "Example"}"`,
+            `> Adventure in 1st, 2nd, or 3rd person: ${cfg.pov}${["st", "nd", "rd"][cfg.pov - 1] || "nd"}`,
+            `> Max active NPCs per scene: ${cfg.maxActive}`,
+            `> Max brain size relative to story context: ${cfg.percent}%`,
+            `> Recent turns searched for name triggers: ${cfg.distance}`,
+            `> Visual indicator of current NPC triggers: "${cfg.indicator}"`,
+            `> Thought formation chance per turn: ${cfg.chance}%`,
+            `> Half thought chance for Do/Say/Story: ${cfg.half}`,
+            `> Brain card notes store brains as JSON: ${cfg.json}`,
+            `> Enable debug mode to see model tasks: ${cfg.debug}`,
+            `> Pin this config card near the top: ${cfg.pin}`,
+            `> Write NPC names (or "Name = Alias1, Alias2") at the bottom of Notes.`
+        ].join("\n");
+
+        const buildDesc = () => [
+            `> Inner Self ${VERSION} (Lean Stack Edition). Compatible with Universal Day & Bond Tracker, StoryGuard, ProseCraft, and LiteRPG.`,
+            `\n🧠 HOW BRAIN CARDS WORK:`,
+            `Inner Self creates a "Brain" card for every NPC listed below. These cards store the NPC's evolving psychology.`,
+            `\n1. THE DIVIDER: Use "--- THOUGHTS ---" in the Notes. Everything ABOVE this line is PINNED (permanent lore/voice) and will never be overwritten by the AI. Everything BELOW is dynamic.`,
+            `\n2. FIXED SLOTS: Use these keys to define stable psychology (example "MASK: Cold and distant"):`,
+            `- MASK: The outward facade/persona they show others.`,
+            `- INNER: Their true, private feelings.`,
+            `- GOAL: Their current immediate motive.`,
+            `- SECRET: Something they are hiding.`,
+            `- MISBELIEF: A wrong assumption they hold about the world or player.`,
+            `\n3. DYNAMIC BEATS: The AI automatically adds "BEATS" (short observations) below the slots. It keeps the 3 most relevant ones to save tokens.`,
+            `\n4. ALIASES: Use "Name = Alias1, Alias2" below to ensure the mod triggers regardless of whether you use their given name or a title.`,
+            `\nNPC LIST (Highest priority first):`,
+            `\n${(cfg.agentsRaw || []).join("\n")}`
+        ].join("\n");
+
+        if (!cfg.card) {
+            Object.assign(cfg, fallback);
+            cfg.allow = S.IS_INNER_SELF_ENABLED_BY_DEFAULT;
+            cfg.player = S.PREDETERMINED_PLAYER_CHARACTER_NAME;
+            cfg.pov = S.FIRST_SECOND_OR_THIRD_PERSON_POV;
+            cfg.maxActive = S.MAX_ACTIVE_NPCS_PER_SCENE;
+            cfg.percent = S.PERCENTAGE_OF_RECENT_STORY_USED_FOR_BRAINS;
+            cfg.distance = S.NUMBER_OF_ACTIONS_TO_LOOK_BACK_FOR_TRIGGERS;
+            cfg.indicator = S.ACTIVE_CHARACTERS_VISUAL_INDICATOR_SYMBOL;
+            cfg.chance = S.THOUGHT_FORMATION_CHANCE_PER_TURN;
+            cfg.half = S.IS_THOUGHT_CHANCE_HALF_FOR_DO_SAY_STORY;
+            cfg.debug = S.IS_DEBUG_MODE_ENABLED_BY_DEFAULT;
+            cfg.pin = S.IS_CONFIG_CARD_PINNED_BY_DEFAULT;
+            addStoryCard("Configure Inner Self", buildEntry(), "class", "Configure \nInner Self", buildDesc());
+            return getConfig(pending);
+        }
+
+        const parseBool = (val, def) => {
+            const s = simplify(val || "");
+            if (["true", "t", "yes", "y", "on", "1"].includes(s)) return true;
+            if (["false", "f", "no", "n", "off", "0"].includes(s)) return false;
+            return def;
+        };
+        const parseIntBound = (val, lo, hi, def) => {
+            const n = parseInt(String(val || "").split(/[./]/, 1)[0].replace(/[^\d]+/g, ""), 10);
+            return Number.isInteger(n) ? Math.min(Math.max(lo, n), hi) : def;
+        };
+
+        const map = {};
+        for (const src of [cfg.card.entry, cfg.card.description]) {
+            if (typeof src !== "string") continue;
+            for (const blk of src.split(/\s*>[\s>]*/)) {
+                const idx = blk.indexOf(":");
+                if (idx === -1) continue;
+                map[simplify(blk.slice(0, idx))] = blk.slice(idx + 1).trim();
+            }
+        }
+
+        cfg.allow = parseBool(map[simplify("Enable Inner Self")], S.IS_INNER_SELF_ENABLED_BY_DEFAULT);
+        cfg.guide = parseBool(map[simplify("Show detailed guide")], false);
+        const rawPlayer = (map[simplify("First name of player character")] || "").replace(/["]/g, "").replace("Example", "").trim();
+        cfg.player = rawPlayer || S.PREDETERMINED_PLAYER_CHARACTER_NAME || "Example";
+        cfg.pov = parseIntBound(map[simplify("Adventure in 1st, 2nd, or 3rd person")], 1, 3, S.FIRST_SECOND_OR_THIRD_PERSON_POV);
+        cfg.maxActive = parseIntBound(map[simplify("Max active NPCs per scene")], 1, 5, S.MAX_ACTIVE_NPCS_PER_SCENE);
+        cfg.percent = parseIntBound(map[simplify("Max brain size relative to story context")], 1, 95, S.PERCENTAGE_OF_RECENT_STORY_USED_FOR_BRAINS);
+        cfg.distance = parseIntBound(map[simplify("Recent turns searched for name triggers")], 1, 250, S.NUMBER_OF_ACTIONS_TO_LOOK_BACK_FOR_TRIGGERS);
+        const rawInd = map[simplify("Visual indicator of current NPC triggers")];
+        cfg.indicator = typeof rawInd === "string" ? rawInd.replace(/["\u200B-\u200D]+/g, "").trim() : S.ACTIVE_CHARACTERS_VISUAL_INDICATOR_SYMBOL;
+        cfg.chance = parseIntBound(map[simplify("Thought formation chance per turn")], 0, 100, S.THOUGHT_FORMATION_CHANCE_PER_TURN);
+        cfg.half = parseBool(map[simplify("Half thought chance for Do/Say/Story")], S.IS_THOUGHT_CHANCE_HALF_FOR_DO_SAY_STORY);
+        cfg.json = parseBool(map[simplify("Brain card notes store brains as JSON")], false);
+        cfg.debug = parseBool(map[simplify("Enable debug mode to see model tasks")], false);
+        cfg.pin = parseBool(map[simplify("Pin this config card near the top")], false);
+
+        // --- ROBUST PLAYER ROSTER PARSER ---
+        let listRaw = "";
+        const descText = String(cfg.card.description || "");
+        const npcMatch = descText.match(/NPC\s*LIST[^\n:]*:\s*([\s\S]*)$/i);
+
+        if (npcMatch) {
+            listRaw = npcMatch[1].trim();
+        } else {
+            for (const k of Object.keys(map)) {
+                if (k.includes("priority") || k.includes("write") || k.includes("character")) {
+                    if (map[k] && k !== simplify("First name of player character")) listRaw = map[k];
+                }
+            }
+        }
+
+        const lines = listRaw ? listRaw.split(/\n/) : (npcMatch ? [] : (S.IMPORTANT_SCENARIO_CHARACTERS ? S.IMPORTANT_SCENARIO_CHARACTERS.split(",") : []));
+        const rawLines = [...lines.map(line => cleanStr(line)).filter(Boolean), ...pending];
+        const parsedInput = parseRoster(rawLines);
+
+        if (npcMatch || parsedInput.agents.length > 0) {
+            cfg.agents = parsedInput.agents;
+            cfg.aliasMap = parsedInput.aliasMap;
+        } else {
+            const fallbackRoster = parseRoster([...existingMetaAgents]);
+            cfg.agents = fallbackRoster.agents;
+            cfg.aliasMap = fallbackRoster.aliasMap;
+        }
+
+        // Auto-purge old brain cards if the player removed an NPC (saves F2P tokens)
+        if (npcMatch) {
+            const activeSet = new Set(cfg.agents.map(a => a.toLowerCase()));
+            for (let i = storyCards.length - 1; i >= 0; i--) {
+                const c = storyCards[i];
+                if (c && typeof c.keys === "string" && c.keys.includes("\"agent\"")) {
+                    const meta = deserialize(c.keys);
+                    const ag = cleanWord(meta.agent || "").toLowerCase();
+                    if (ag && !activeSet.has(ag)) storyCards.splice(i, 1);
+                }
+            }
+        }
+
+        cfg.card.type = "class";
+        cfg.card.title = "Configure \nInner Self";
+        cfg.card.entry = buildEntry();
+        // NEVER overwrite the player's Notes description so edits & aliases persist:
+        // cfg.card.description = buildDesc();
+        return cfg;
+    };
+
+    const findOrCreateBrainCard = (name, createIfMissing = false) => {
+        const low = name.toLowerCase();
+        for (const card of storyCards) {
+            if (typeof card.keys === "string" && card.keys.includes("\"agent\"")) {
+                const meta = deserialize(card.keys);
+                if ((meta.agent || "").toLowerCase() === low) return card;
+            }
+        }
+        if (!createIfMissing) return null;
+        return addStoryCard(
+            JSON.stringify({ agent: name }),
+            `// initialized @ D${getTBDay() ?? 1}`,
+            "Brain",
+            name,
+            `${DIVIDER}\n`,
+            { returnCard: true }
+        );
+    };
+
+    const parseBrainNotes = (desc = "") => {
+        const textDesc = String(desc || "").trim();
+        let pinnedLines = [];
+        let thoughtText = textDesc;
+        const divIdx = textDesc.indexOf(DIVIDER);
+        if (divIdx !== -1) {
+            pinnedLines = textDesc.slice(0, divIdx).split("\n").map(l => l.trimEnd()).filter(Boolean);
+            thoughtText = textDesc.slice(divIdx + DIVIDER.length).trim();
+        } else {
+            const rawLines = textDesc.split("\n");
+            const bodyLines = [];
+            let hitThoughts = false;
+            for (const line of rawLines) {
+                const t = line.trim();
+                if (!t) continue;
+                const isFixed = /^(?:MASK|INNER|GOAL|SECRET|MISBELIEF)\s*:/i.test(t);
+                const isBeat = /^(?:BEAT_\d+|\[D\d+\])/i.test(t);
+                const isLegacy = /^[a-z0-9_]+\s*:\s*\d+\s*→/i.test(t);
+                if (hitThoughts || isFixed || isBeat || isLegacy) {
+                    hitThoughts = true;
+                    bodyLines.push(t);
+                } else {
+                    pinnedLines.push(line.trimEnd());
+                }
+            }
+            thoughtText = bodyLines.join("\n");
+        }
+        const slots = {};
+        const beats = [];
+        for (const raw of thoughtText.split("\n")) {
+            const line = raw.trim();
+            if (!line) continue;
+            const slotMatch = line.match(/^(MASK|INNER|GOAL|SECRET|MISBELIEF)\s*:\s*([\s\S]+)$/i);
+            if (slotMatch) {
+                slots[slotMatch[1].toUpperCase()] = slotMatch[2].trim();
+                continue;
+            }
+            const beatMatch = line.match(/^(?:BEAT_\d+\s*:\s*|-\s*)?(\[D\d+\]\s*)?([\s\S]+)$/i);
+            const legacyMatch = line.match(/^[a-z0-9_]+\s*:\s*\d+\s*→\s*([\s\S]+)$/i);
+            if (legacyMatch) {
+                beats.push(legacyMatch[1].trim());
+            } else if (beatMatch) {
+                const val = `${beatMatch[1] || ""}${beatMatch[2]}`.trim();
+                if (val) beats.push(val);
+            }
+        }
+        return { pinned: pinnedLines.join("\n").trim(), slots, beats: beats.slice(-3) };
+    };
+
+    const serializeBrainNotes = ({ pinned, slots, beats }, charLimit = MAX_CARD_CHARS) => {
+        const localSlots = { ...slots };
+        const curBeats = [...beats].slice(-3);
+        const buildThoughtLines = () => {
+            const out = [];
+            for (const key of FIXED_SLOTS) {
+                if (localSlots[key]) out.push(`${key}: ${localSlots[key]}`);
+            }
+            for (const b of curBeats) out.push(`- ${b}`);
+            return out.join("\n");
+        };
+        const assemble = (body) => {
+            if (pinned && body) return `${pinned}\n\n${DIVIDER}\n${body}`;
+            if (pinned) return `${pinned}\n\n${DIVIDER}`;
+            return body ? `${DIVIDER}\n${body}` : DIVIDER;
+        };
+        let result = assemble(buildThoughtLines());
+        while (result.length > charLimit && curBeats.length > 0) {
+            curBeats.shift();
+            result = assemble(buildThoughtLines());
+        }
+        for (const dropKey of ["MISBELIEF", "GOAL", "SECRET", "INNER", "MASK"]) {
+            if (result.length <= charLimit) break;
+            if (localSlots[dropKey]) {
+                const maxVal = Math.max(24, localSlots[dropKey].length - (result.length - charLimit) - 4);
+                localSlots[dropKey] = localSlots[dropKey].slice(0, maxVal).trim();
+                result = assemble(buildThoughtLines());
+            }
+        }
+        return result.trim();
+    };
+
+    const keywordOverlap = (a = "", b = "") => {
+        const stopWords = new Set(["the", "and", "that", "this", "with", "for", "not", "will", "have", "from", "into", "still", "yet", "must", "cannot", "should"]);
+        const tok = (s) => new Set(s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(w => w.length > 2 && !stopWords.has(w)));
+        const sa = tok(a), sb = tok(b);
+        if (sa.size === 0 || sb.size === 0) return 0;
+        let hit = 0;
+        for (const w of sa) if (sb.has(w)) hit++;
+        return hit / Math.min(sa.size, sb.size);
+    };
+
+    const matchesAlias = (haystackLower, aliases = []) => {
+        for (const alias of aliases) {
+            const a = alias.toLowerCase();
+            if (!a) continue;
+            let p = haystackLower.indexOf(a);
+            while (p !== -1) {
+                const before = p > 0 ? haystackLower.charCodeAt(p - 1) : 0;
+                const after = (p + a.length) < haystackLower.length ? haystackLower.charCodeAt(p + a.length) : 0;
+                const isWordChar = (c) => (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+                if (!isWordChar(before) && !isWordChar(after)) return true;
+                p = haystackLower.indexOf(a, p + 1);
+            }
+        }
+        return false;
+    };
+
+    if (hook === "input") {
+        let cmdStr = text.trim();
+        const sayMatch = cmdStr.match(/^>\s*[\s\S]*?\s+(?:says?|does?)\s+"([\s\S]*)"$/i);
+        if (sayMatch) cmdStr = sayMatch[1].trim();
+        else if (cmdStr.startsWith(">")) cmdStr = cmdStr.replace(/^>\s*You\s+/i, "").trim();
+        if (/^\/brain(?:\s|$)/i.test(cmdStr)) {
+            const config = getConfig();
+            const arg = cmdStr.replace(/^\/brain\s*/i, "").trim();
+            if (!arg || arg.toLowerCase() === "stats") {
+                const lines = config.agents.map(ag => {
+                    const c = findOrCreateBrainCard(ag, false);
+                    const len = c ? (c.description || "").length : 0;
+                    const est = Math.ceil(len / 4);
+                    const frozen = IS.frozen[ag.toLowerCase()] ? " [FROZEN]" : "";
+                    return `${ag}: ${len}c (~${est}t)${frozen}`;
+                });
+                state.message = lines.length ? `Inner Self HUD:\n${lines.join("\n")}` : "Inner Self: No NPCs configured.";
+            } else {
+                const matchAg = config.agents.find(a => a.toLowerCase() === arg.toLowerCase()) || arg;
+                const card = findOrCreateBrainCard(matchAg, false);
+                state.message = card ? `[${matchAg}] (${(card.description || "").length}c)\n${card.description}` : `No Brain card found for "${arg}".`;
+            }
+            IS.cmd = true; globalThis.text = "\u200B"; return globalThis.text;
+        }
+        if (/^\/pin\s+/i.test(cmdStr)) {
+            const rest = cmdStr.replace(/^\/pin\s+/i, "").trim();
+            const sep = rest.search(/\s*[|:]\s*/);
+            if (sep !== -1) {
+                const target = cleanWord(rest.slice(0, sep));
+                const note = rest.slice(sep).replace(/^\s*[|:]\s*/, "").trim();
+                const config = getConfig();
+                const ag = config.agents.find(a => a.toLowerCase() === target.toLowerCase()) || target;
+                const card = findOrCreateBrainCard(ag, true);
+                const parsed = parseBrainNotes(card.description);
+                parsed.pinned = parsed.pinned ? `${parsed.pinned}\n${note}` : note;
+                card.description = serializeBrainNotes(parsed, MAX_CARD_CHARS);
+                state.message = `Pinned note added to ${ag}.`;
+            } else { state.message = `Usage: /pin Name | Your pinned note`; }
+            IS.cmd = true; globalThis.text = "\u200B"; return globalThis.text;
+        }
+        if (/^\/freeze\s+/i.test(cmdStr)) {
+            const target = cleanWord(cmdStr.replace(/^\/freeze\s+/i, ""));
+            const key = target.toLowerCase();
+            IS.frozen[key] = !IS.frozen[key];
+            if (!IS.frozen[key]) delete IS.frozen[key];
+            state.message = `${target}: ${IS.frozen[key] ? "FROZEN (0t)" : "UNFROZEN"}`;
+            IS.cmd = true; globalThis.text = "\u200B"; return globalThis.text;
+        }
+        return globalThis.text;
+    }
+
+    if (hook === "context" || Number.isInteger(info.maxChars)) {
+        if (IS.cmd) {
+            IS.cmd = false; globalThis.stop = true; globalThis.text = " "; return globalThis.text;
+        }
+        const curAct = getActionCount();
+        if (IS.snap && curAct <= IS.snap.actionCount) {
+            const oldCard = findOrCreateBrainCard(IS.snap.agent, false);
+            if (oldCard) { oldCard.entry = IS.snap.entry; oldCard.description = IS.snap.description; }
+            IS.snap = null;
+        }
+        IS.agent = "";
+        const config = getConfig();
+        if (config.pin && config.card) {
+            const idx = storyCards.indexOf(config.card);
+            if (idx > 0) { storyCards.splice(idx, 1); storyCards.unshift(config.card); }
+        }
+        if (!config.allow || config.agents.length === 0) {
+            for (const c of storyCards) deindicate(c);
+            globalThis.text ||= " "; return globalThis.text;
+        }
+        const activeAgents = [];
+        const activeSet = new Set();
+        let remaining = config.distance;
+        for (let i = history.length - 1; i >= 0 && remaining > 0; i--) {
+            const actText = history[i]?.text ?? history[i]?.rawText;
+            if (typeof actText !== "string" || !actText.trim()) continue;
+            remaining--;
+            const lower = actText.toLowerCase();
+            for (const ag of config.agents) {
+                if (IS.frozen[ag.toLowerCase()] || activeSet.has(ag)) continue;
+                if (matchesAlias(lower, config.aliasMap[ag] || [ag])) { activeSet.add(ag); activeAgents.push(ag); }
+            }
+        }
+        activeAgents.sort((a, b) => config.agents.indexOf(a) - config.agents.indexOf(b));
+        const isTightModel = Number.isInteger(info.maxChars) && info.maxChars <= 10500;
+        const chosenAgents = activeAgents.slice(0, config.maxActive);
+        const totalBudget = isTightModel ? TIGHT_TOTAL_CHARS : MAX_CARD_CHARS;
+        const getSliceBudget = (index, totalCount) => {
+            if (totalCount <= 1) return totalBudget;
+            if (index === 0) return Math.floor(totalBudget * 0.5);
+            return Math.floor((totalBudget * 0.5) / (totalCount - 1));
+        };
+        for (const c of storyCards) deindicate(c);
+        const subtextBlocks = [];
+        for (let i = 0; i < chosenAgents.length; i++) {
+            const ag = chosenAgents[i];
+            const card = findOrCreateBrainCard(ag, true);
+            if (config.indicator) card.title = `${config.indicator}\u200B ${ag}`;
+            const parsed = parseBrainNotes(card.description);
+            if ((card.description || "").length > MAX_CARD_CHARS) card.description = serializeBrainNotes(parsed, MAX_CARD_CHARS);
+            const sliceLimit = getSliceBudget(i, chosenAgents.length);
+            const injectedNotes = serializeBrainNotes(parsed, sliceLimit);
+            const compactBody = injectedNotes.replace(DIVIDER, "").split("\n").map(l => l.trim()).filter(Boolean).join(" | ");
+            if (compactBody) subtextBlocks.push(`[${ag} — Subtext | ${compactBody}]`);
+        }
+        if (chosenAgents.length === 0) { globalThis.text ||= " "; return globalThis.text; }
+        const subtextInjection = subtextBlocks.join("\n");
+        const needle = "Recent Story:";
+        const needleIdx = text.indexOf(needle);
+        if (subtextInjection) {
+            if (needleIdx !== -1) text = `${text.slice(0, needleIdx)}${subtextInjection}\n\n${text.slice(needleIdx)}`;
+            else text = `${subtextInjection}\n\n${text}`;
+        }
+        const pickWeightedAgent = (list) => {
+            const n = list.length;
+            if (n === 1) return list[0];
+            const totalW = (n * (n + 1)) / 2;
+            let r = Math.random() * totalW;
+            for (let i = 0; i < n; i++) {
+                r -= (n - i);
+                if (r < 0) return list[i];
+            }
+            return list[0];
+        };
+        const targetAgent = pickWeightedAgent(chosenAgents);
+        const prevType = getPrevAction()?.type;
+        const stackBusy = state.IS_YIELD === true || /\[(?:COMBAT|2D6|ROLL|MISSION|TACTICAL|LOOP|GUARD|PROSE|VOICE ALERT)/i.test(text);
+        const isContinue = prevType === "continue";
+        const isRetry = IS.hash === historyHash();
+        const effectiveChance = config.chance / (config.half && ["do", "say", "story"].includes(prevType) ? 2 : 1);
+        if (!isRetry && !isContinue && !stackBusy && (Math.random() * 100) < effectiveChance) {
+            IS.agent = targetAgent;
+            const povLabel = ["1st person", "2nd person (\"you\")", "3rd person"][config.pov - 1] || "2nd person";
+            const taskPrompt = [
+                `<SYSTEM>`,
+                `On line 1 ONLY, output one hidden thought for ${targetAgent} inside double brackets:`,
+                `[[INNER: 1st-person thought <=15 words]]`,
+                `(Tags: MASK, INNER, GOAL, SECRET, MISBELIEF, BEAT).`,
+                `Then write ${povLabel} novel prose (as ${config.player}). Never use "REACTION:" or "Name:" script headers. React only to what ${targetAgent} directly sees/hears.`,
+                `</SYSTEM>`
+            ].join("\n");
+            text = `${text.trimEnd()}\n\n${taskPrompt}\n\n`;
+        }
+        globalThis.text = text.trimStart() || " ";
+        return globalThis.text;
+    }
+
+    const config = getConfig();
+    if (config.guide) {
+        globalThis.text = `>>> Inner Self ${VERSION} (Lean Stack Edition)\nCommands: /brain stats | /brain Name | /pin Name | note | /freeze Name\nUse "--- THOUGHTS ---" in Brain Notes to protect pinned headers above auto-slots.\n(Please erase before continuing) <<<`;
+        IS.agent = ""; return globalThis.text;
+    }
+    if (!config.allow) {
+        IS.agent = ""; return globalThis.text;
+    }
+    const activeName = cleanStr(IS.agent);
+    IS.agent = "";
+    const updates = [];
+    const tagRegex = /\[\[?\s*(MASK|INNER|GOAL|SECRET|MISBELIEF|BEAT)\s*:\s*([^\[\]\n]{4,180}?)\s*\]?\]/gi;
+    let stripped = text.replace(tagRegex, (full, slot, thought) => {
+        updates.push({ slot: slot.toUpperCase(), thought: cleanStr(thought).replace(/\s+/g, " ") });
+        return config.debug ? `${full}\n\n` : "";
+    });
+    stripped = stripped.split("\n").filter(line => {
+        const t = line.trim();
+        return !(
+            /^<\/?SYSTEM>$/i.test(t)
+            || /^(?:Valid SLOTs|STRICT OUTPUT|SHORT TASK|EXACT SHAPE|\(Tags):/i.test(t)
+            || /^On line 1 ONLY, output one hidden thought/i.test(t)
+            || /^Then write .* novel prose/i.test(t)
+            || /^Before continuing in .* output ONE compact internal update/i.test(t)
+            || /^(?:MASK|INNER|GOAL|SECRET|MISBELIEF|MISSELF|BEAT|REACTION)\s*:/i.test(t)
+            || /^\[{1,2}\s*(?:MISSELF|REACTION)\s*:/i.test(t)
+        );
+    }).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+    globalThis.text = stripped || "\u200B";
+    const curHash = historyHash();
+    if (activeName && updates.length > 0 && IS.hash !== curHash) {
+        const card = findOrCreateBrainCard(activeName, true);
+        IS.snap = { actionCount: getActionCount(), agent: activeName, entry: card.entry || "", description: card.description || "" };
+        const parsed = parseBrainNotes(card.description);
+        const day = getTBDay();
+        const dayTag = day !== null ? `[D${day}] ` : "";
+        const opLogs = [];
+        for (const { slot, thought } of updates.slice(0, 2)) {
+            if (!thought || thought.split(/\s+/).length < 2) continue;
+            if (FIXED_SLOTS.includes(slot)) {
+                parsed.slots[slot] = thought;
+                IS.ops++;
+                opLogs.push(`// op ${IS.ops} [D${day ?? "?"}]\n${slot}: ${thought}`);
+            } else {
+                const tagged = `${dayTag}${thought}`;
+                const echoIdx = parsed.beats.findIndex(b => keywordOverlap(b, thought) >= 0.55);
+                if (echoIdx !== -1) parsed.beats[echoIdx] = tagged;
+                else parsed.beats.push(tagged);
+                if (parsed.beats.length > 3) parsed.beats = parsed.beats.slice(-3);
+                IS.ops++;
+                opLogs.push(`// op ${IS.ops}\nBEAT: ${tagged}`);
+            }
+        }
+        if (opLogs.length > 0) {
+            card.description = serializeBrainNotes(parsed, MAX_CARD_CHARS);
+            const blocks = `${card.entry || ""}\n\n${opLogs.join("\n\n")}`.trim().split(/\n\n+/).filter(Boolean);
+            let newEntry = "";
+            for (let i = blocks.length - 1; i >= 0; i--) {
+                const candidate = newEntry ? `${blocks[i]}\n\n${newEntry}` : blocks[i];
+                if (candidate.length <= MAX_CARD_CHARS) newEntry = candidate;
+                else break;
+            }
+            card.entry = newEntry || blocks[blocks.length - 1].slice(0, MAX_CARD_CHARS);
+            IS.hash = curHash;
+        }
+    }
+    return globalThis.text;
+}
