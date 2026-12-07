@@ -1,0 +1,5 @@
+const modifier = (text) => {
+    text = InnerSelf("output", text);
+    return { text };
+};
+modifier(text);
